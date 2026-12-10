@@ -1,0 +1,14 @@
+# Build the smfc image from the local source tree (fork) instead of installing a release from PyPI.
+# Usage (from the repository root): docker build -t smfc-local -f docker/Dockerfile-alpine-local .
+FROM alpine:3.24.2
+LABEL org.opencontainers.image.title="smfc (tlusk fork)"
+RUN apk add --no-cache ipmitool python3 py3-udev smartmontools
+RUN ln -s /usr/sbin/ipmitool /usr/bin/ipmitool
+# py3-pip is installed, used and removed in one layer, otherwise it stays in the image.
+COPY . /src
+RUN apk add --no-cache --virtual .depends py3-pip && \
+    pip install --prefix=/usr --no-cache-dir --break-system-packages /src && \
+    rm -rf /src && \
+    apk del .depends
+ADD --chmod=755 docker/entrypoint.sh /entrypoint.sh
+ENTRYPOINT ["/entrypoint.sh"]

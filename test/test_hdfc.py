@@ -14,7 +14,8 @@ from mock import MagicMock
 from pytest_mock import MockerFixture
 from smfc import Log
 from smfc.config import Config
-from smfc.hdfc import SMARTCTL_TIMEOUT
+from smfc import HdFc
+from smfc.hdfc import SMARTCTL_TIMEOUT, DiskStandby
 from .test_config_builders import create_hd_config
 from .test_fixtures import TestData
 from .test_fc_helpers import assert_fc_base_contract, build_hd_fc, make_bare_hd_fc
@@ -102,14 +103,10 @@ class TestHdFc:
     @pytest.mark.parametrize(
         "data_count, names, standby_hd_limit",
         [
-            # hd_names= not specified (no devices -> count <= 0)
-            pytest.param(0, None, 2, id="no-names"),
             # standby_hd_limit < 0
             pytest.param(2, None, -1, id="limit-negative"),
             # standby_hd_limit > count
             pytest.param(2, None, 4, id="limit-exceeds-count"),
-            # Device name cannot be reached in the udev database
-            pytest.param(1, ["raise"], 4, id="unreachable-name"),
         ],
     )
     def test_init_rejects_invalid_config(self, mocker: MockerFixture, td: TestData, data_count: int, names,
@@ -117,12 +114,126 @@ class TestHdFc:
         """Negative unit test for HdFc.__init__() method with invalid configuration. It contains the following steps:
         - mock pyudev.Context.__new__, pyudev.Device.__new__, pyudev.Devices.from_device_file, Ipmi.__new__,
           smfc.FanController.get_hwmon_path, smfc.HdFc._exec_smartctl, and builtins.print via build_hd_fc
-        - call build_hd_fc with an invalid device list (no devices, "raise" name) or standby_hd_limit out of range
+        - call build_hd_fc with a standby_hd_limit that is out of range
         - ASSERT: HdFc.__init__ raises ValueError
         """
         with pytest.raises(ValueError):
             build_hd_fc(mocker, td, count=data_count, names=names, standby_guard_enabled=True,
                         standby_hd_limit=standby_hd_limit)
+
+    def test_init_rejects_empty_names_without_discovery(self, mocker: MockerFixture, td: TestData):
+        """Negative unit test for HdFc.__init__() method with empty hd_names and no disk found by the discovery.
+        - mock smfc.HdFc.discover_disks to return an empty list
+        - call build_hd_fc with an empty hd_names list
+        - ASSERT: HdFc.__init__ raises ValueError
+        """
+        mocker.patch("smfc.HdFc.discover_disks", MagicMock(return_value=[]))
+        with pytest.raises(ValueError):
+            build_hd_fc(mocker, td, count=0, names=[])
+
+    def test_init_discovers_disks_when_names_empty(self, mocker: MockerFixture, td: TestData):
+        """Positive unit test for HdFc.__init__() method with empty hd_names. It contains the following steps:
+        - mock smfc.HdFc.discover_disks to return the generated device names
+        - call build_hd_fc with an empty hd_names list
+        - ASSERT: the controller uses the discovered disks
+        """
+        mocker.patch("smfc.HdFc.discover_disks", MagicMock(side_effect=lambda: list(td.hd_name_list)))
+        h = build_hd_fc(mocker, td, count=3, names=[])
+        assert h.fc.count == 3
+        assert h.fc.hd_device_names == td.hd_name_list
+
+    def test_init_tolerates_unreachable_name(self, mocker: MockerFixture, td: TestData):
+        """Positive unit test for HdFc.__init__() method with a disk that cannot be reached in the udev database.
+        - call build_hd_fc with one unreachable disk ("raise" makes the mocked udev lookup fail)
+        - ASSERT: no exception, the disk is flagged as missing and excluded (all disks gone -> minimum temperature)
+        """
+        h = build_hd_fc(mocker, td, count=1, names=["raise"])
+        assert h.fc.count == 1
+        assert h.fc.hwmon_path == [""]
+        assert h.fc._missing == [True]
+        assert h.fc.get_temp() == h.cfg.min_temp
+
+    def test_discover_disks(self, tmp_path):
+        """Positive unit test for HdFc.discover_disks() method over a fake /dev/disk/by-id and /sys/block tree.
+        - sda: rotational disk with ata-, scsi-, wwn- aliases and a partition alias -> ata- alias returned once
+        - sdb: SSD (non-rotational), sdc: removable, md0: no `device` link, nvme: NVMe -> all skipped
+        - sdd: rotational disk with only a wwn- alias -> returned
+        """
+        by_id, sys_block = tmp_path / "by-id", tmp_path / "sys"
+        by_id.mkdir()
+        sys_block.mkdir()
+
+        def disk(name: str, rotational: str = "1", removable: str = "0", device: bool = True):
+            (sys_block / name / "queue").mkdir(parents=True)
+            (sys_block / name / "queue" / "rotational").write_text(rotational + "\n")
+            (sys_block / name / "removable").write_text(removable + "\n")
+            if device:
+                (sys_block / name / "device").mkdir()
+            (tmp_path / name).write_text("")
+
+        disk("sda")
+        disk("sdb", rotational="0")
+        disk("sdc", removable="1")
+        disk("md0", device=False)
+        disk("nvme0n1")
+        disk("sdd")
+        for alias, target in [("wwn-0x1", "sda"), ("scsi-1", "sda"), ("ata-A", "sda"), ("ata-A-part1", "sda"),
+                              ("ata-SSD", "sdb"), ("ata-REM", "sdc"), ("md-name-x", "md0"), ("nvme-X", "nvme0n1"),
+                              ("wwn-0x2", "sdd")]:
+            (by_id / alias).symlink_to(tmp_path / target)
+        assert HdFc.discover_disks(str(by_id), str(sys_block)) == [str(by_id / "ata-A"), str(by_id / "wwn-0x2")]
+        assert HdFc.discover_disks(str(tmp_path / "missing"), str(sys_block)) == []
+
+    def test_get_nth_temp_smartctl_does_not_wake_disk(self, mocker: MockerFixture):
+        """Positive/negative unit test for HdFc._get_nth_temp() over the smartctl branch with a sleeping disk.
+        - ASSERT: smartctl is called with `-n standby`
+        - ASSERT: a disk reported in STANDBY raises DiskStandby (it is not an error and no temperature is read)
+        """
+        fc = make_bare_hd_fc(count=1, hd_device_names=["/dev/sda"], hwmon_path=[""])
+        ok = subprocess.CompletedProcess([], returncode=0, stdout="Current Drive Temperature:     37 C\n", stderr="")
+        mock_exec = MagicMock(return_value=ok)
+        mocker.patch("smfc.HdFc._exec_smartctl", mock_exec)
+        assert fc._get_nth_temp(0) == 37.0
+        assert mock_exec.call_args.args[0] == ["-n", "standby", "-a", "/dev/sda"]
+        mock_exec.return_value = subprocess.CompletedProcess([], returncode=2, stderr="",
+                                                             stdout="Device is in STANDBY mode, exit(2)\n")
+        with pytest.raises(DiskStandby):
+            fc._get_nth_temp(0)
+
+    def test_get_temp_skips_standby_and_missing_disks(self, mocker: MockerFixture, td: TestData):
+        """Positive unit test for HdFc.get_temp() with sleeping and unreadable disks (error_tolerance=0).
+        - build an HdFc via build_hd_fc with 3 disks using the smartctl branch
+        - ASSERT: a disk in STANDBY is left out of the calculation and it is not an error
+        - ASSERT: an unreadable disk is left out instead of raising, and it comes back when readable again
+        - ASSERT: all disks asleep -> minimum temperature; unreadable existing disks only -> maximum temperature
+        """
+        h = build_hd_fc(mocker, td, count=3, hwmon="empty", error_tolerance=0, temp_calc=Config.CALC_MAX)
+        fc = h.fc
+        sleeping = subprocess.CompletedProcess([], returncode=2, stdout="Device is in STANDBY mode, exit(2)\n",
+                                               stderr="")
+
+        def temp(t: int):
+            return subprocess.CompletedProcess([], returncode=0, stdout=f"Current Drive Temperature: {t} C\n",
+                                               stderr="")
+
+        def run_with(results):
+            mocker.patch("smfc.HdFc._exec_smartctl", MagicMock(side_effect=results))
+            return fc.get_temp()
+
+        assert run_with([temp(40), sleeping, temp(35)]) == 40.0
+        assert fc._standby == [False, True, False]
+        assert len(fc.last_per_device_temps) == 3
+        # An unreadable disk (no temperature in the output) does not stop the controller.
+        broken = subprocess.CompletedProcess([], returncode=1, stdout="", stderr="")
+        assert run_with([temp(40), broken, temp(35)]) == 40.0
+        assert fc._missing == [False, True, False]
+        assert run_with([temp(41), temp(30), temp(35)]) == 41.0
+        assert fc._missing == [False, False, False]
+        # All disks asleep -> minimum temperature.
+        assert run_with([sleeping] * 3) == h.cfg.min_temp
+        # Existing disks that cannot be read -> fail-safe maximum temperature.
+        mocker.patch("smfc.hdfc.os.path.exists", MagicMock(return_value=True))
+        assert run_with([broken] * 3) == h.cfg.max_temp
 
     @pytest.mark.parametrize(
         "hd_names",

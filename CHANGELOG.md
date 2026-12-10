@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added (fork)
+- **`[HD] hd_names=` can be empty: the rotational disks in `/dev/disk/by-id` are discovered automatically.** One alias is used per disk (`ata-`, then `scsi-`, then others, `wwn-` last). Partitions, SSDs, NVMe, USB, removable and md/dm devices are skipped.
+- **`docker/Dockerfile-alpine-local` builds the image from the local source tree.**
+
+### Changed (fork)
+- **A sleeping disk is not woken up by the temperature read.** The `smartctl` temperature read uses `-n standby`: a disk in STANDBY/SLEEP is not read and it is left out of the temperature calculation. If all disks sleep, the minimum temperature is used.
+- **A missing or unreadable disk does not stop smfc.** At startup it is logged and ignored. At runtime, after the `error_tolerance=` budget, the disk is left out until it responds again. If no disk can be read, the maximum temperature is used as a fail-safe (fans up).
+
 ### Changed
 - **The DEB package requires Python 3.11 or newer now.** `debian/control` sets `X-Python3-Version: >= 3.11`, so the package depends on `python3 (>= 3.11~)`. Before, it depended on any Python 3 version, so `apt` installed it on Ubuntu 22.04, Linux Mint 21 and Pop!_OS 22.04 with Python 3.10, which are not supported. On these releases, `apt` refuses the installation now and holds back the upgrade of an installed version. The PyPI and RPM packages already required the supported Python version.
 - **`ipmitool_timeout=` and `npu_smi_timeout=` are no longer configuration parameters.** The timeout of each external command is a fixed internal value now: `ipmitool` 10 seconds, `npu-smi` 15 seconds (the earlier defaults). A timeout is a safety limit against a command that never ends, and a healthy call stays far below it, so a parameter gave no benefit. A configuration file that still contains these keys loads without an error, and the keys are ignored. `ipmitool_timeout=0` (wait indefinitely) is no longer possible.

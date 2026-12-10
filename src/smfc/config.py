@@ -664,9 +664,7 @@ class Config:
             enabled = parser[s].getboolean(self.CV_ENABLED, fallback=False)
             hd_names_str = parser[s].get(self.CV_HD_NAMES, "")
             hd_names = self.parse_device_names(hd_names_str) if hd_names_str else []
-            # Validate hd_names is specified when enabled
-            if enabled and not hd_names:
-                raise ValueError(f"[{s}] {self.CV_HD_NAMES} is not specified")
+            # PATCH: an empty hd_names is allowed, HdFc discovers the disks in /dev/disk/by-id automatically.
             for name in hd_names:
                 if "nvme" in name.lower():
                     raise ValueError(f"NVMe drives are not allowed in [{s}], use [NVME] instead: '{name}'")

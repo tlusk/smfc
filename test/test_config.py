@@ -929,17 +929,16 @@ standby_hd_limit = 2
         assert cfg.hd[0].standby_guard_enabled is True
         assert cfg.hd[0].standby_hd_limit == 2
 
-    def test_hd_enabled_without_names_error(self, create_config_file):
-        """Negative unit test for the [HD] section parser inside Config.__init__(). It contains the following steps:
+    def test_hd_enabled_without_names_allowed(self, create_config_file):
+        """Positive unit test for the [HD] section parser inside Config.__init__(). It contains the following steps:
         - mock the on-disk config via the create_config_file fixture (tmp_path-backed)
         - write [HD] with enabled = 1 but no hd_names key and call Config(path)
-        - ASSERT: Config(path) raises ValueError
-        - ASSERT: the error message mentions "hd_names"
+        - ASSERT: Config(path) does not raise (the disks are discovered automatically by HdFc)
+        - ASSERT: the parsed hd_names list is empty
         """
-        config_path = create_config_file("[Ipmi]\n[HD]\nenabled = 1\n")
-        with pytest.raises(ValueError) as exc_info:
-            Config(config_path)
-        assert "hd_names" in str(exc_info.value)
+        cfg = Config(create_config_file("[Ipmi]\n[HD]\nenabled = 1\n"))
+        assert cfg.hd[0].enabled is True
+        assert cfg.hd[0].hd_names == []
 
     def test_hd_nvme_in_names_error(self, create_config_file):
         """Negative unit test for the [HD] section parser inside Config.__init__(). It contains the following steps:

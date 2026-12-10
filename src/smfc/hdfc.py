@@ -3,14 +3,16 @@
 #   smfc package: Supermicro fan control for Linux (home) servers.
 #   smfc.HdFc() class implementation.
 #
+import os
+import re
 import subprocess
 import time
-from typing import List
+from typing import List, Optional
 from pyudev import Context, Devices, DeviceNotFoundByFileError
 from smfc.fancontroller import FanController
 from smfc.ipmi import Ipmi
 from smfc.log import Log
-from smfc.config import HdConfig
+from smfc.config import Config, HdConfig
 
 
 # Timeout of a single `smartctl` execution (sec). A normal call ends in less than one second, the start of a
@@ -19,6 +21,17 @@ from smfc.config import HdConfig
 # `smartctl` ends only when its current command returns. With `sudo`, the signal reaches `sudo` and not
 # `smartctl`, thus a `smartctl` process can stay after the timeout.
 SMARTCTL_TIMEOUT: int = 30
+
+# PATCH: directory scanned for disks when `hd_names=` is empty, and the sysfs block device directory.
+BY_ID_DIR: str = "/dev/disk/by-id"
+SYS_BLOCK_DIR: str = "/sys/block"
+# PATCH: `smartctl -n standby` prints this and exits (exit code 2) without touching a disk in STANDBY/SLEEP mode.
+SMARTCTL_STANDBY_RE = re.compile(r"Device is in (STANDBY|SLEEP)", re.IGNORECASE)
+
+
+class DiskStandby(Exception):
+    """PATCH: the disk is in STANDBY/SLEEP mode, its temperature was deliberately not read."""
+
 
 class HdFc(FanController):
     """Class for HD fan controller."""
@@ -50,10 +63,25 @@ class HdFc(FanController):
         # Store config reference first (required by base class)
         self.config = cfg
 
+        # Early reference to the logger (the base class sets it again), needed for the messages below.
+        self.log = log
+
         # Save HdFc class-specific parameters (validation done in Config).
-        self.hd_device_names = cfg.hd_names
+        # PATCH: if `hd_names=` is empty then all rotational disks are discovered in /dev/disk/by-id.
+        self.hd_device_names = list(cfg.hd_names)
+        if not self.hd_device_names:
+            self.hd_device_names = self.discover_disks()
+            if not self.hd_device_names:
+                raise ValueError(f"[{cfg.section}] hd_names= is empty and no hard disk was found in {BY_ID_DIR}")
+            self.log.msg(Log.LOG_INFO, f"{cfg.section}: hd_names= is empty, discovered {len(self.hd_device_names)} "
+                         f"disk(s) in {BY_ID_DIR}")
         # Save sudo flag.
         self.sudo = sudo
+
+        # PATCH: per-disk state, it must exist before the base class reads the temperatures for the first time.
+        self._standby = [False] * len(self.hd_device_names)     # Disk is in STANDBY (temperature not read).
+        self._missing = [False] * len(self.hd_device_names)     # Disk is unreadable (e.g. removed), excluded.
+        self._hd_state = ""                                     # Last logged "no usable temperature" state.
 
         # Validate that no NVMe devices are listed.
         for name in self.hd_device_names:
@@ -64,11 +92,15 @@ class HdFc(FanController):
         self.hwmon_path = []
         for name in self.hd_device_names:
             # Find a device in udev database based on disk name.
+            # PATCH: a disk that cannot be reached is not a fatal error any more, it is excluded from the
+            # temperature calculation until it can be read again (it is polled with `smartctl`).
             try:
                 block_dev = Devices.from_device_file(udevc, name)
-            except DeviceNotFoundByFileError:
-                raise ValueError(f"hd_names= parameter error: '{name}' cannot be reached.") \
-                    from DeviceNotFoundByFileError
+            except (DeviceNotFoundByFileError, OSError):
+                self.log.msg(Log.LOG_ERROR, f"{cfg.section}: disk '{name}' cannot be reached, it is ignored until "
+                             f"it appears.")
+                self.hwmon_path.append("")
+                continue
             # Add the hwmon path string for NVME/SATA/HDD disks or '' for SAS/SCSI disks.
             self.hwmon_path.append(self.get_hwmon_path(udevc, block_dev.parent))
 
@@ -100,6 +132,59 @@ class HdFc(FanController):
                 self.log.msg(Log.LOG_CONFIG, f"     standby_hd_limit = {self.config.standby_hd_limit}")
             else:
                 self.log.msg(Log.LOG_CONFIG, "   Standby guard is disabled")
+
+    @staticmethod
+    def discover_disks(by_id_dir: str = BY_ID_DIR, sys_block_dir: str = SYS_BLOCK_DIR) -> List[str]:
+        """PATCH: Discover the rotational hard disks in a `/dev/disk/by-id` directory.
+
+        Every disk has several aliases there (ata-, scsi-, wwn-, ...), only one of them is returned per disk
+        (preference: ata-, scsi-, others, wwn-/naa-/eui.). Partitions, md/dm/loop devices, NVMe drives, USB and
+        removable devices, and non-rotational drives (SSDs, virtual disks) are skipped.
+
+        Args:
+            by_id_dir (str): the by-id directory
+            sys_block_dir (str): the sysfs block device directory
+        Returns:
+            List[str]: sorted list of `/dev/disk/by-id/...` device names (empty if no disk was found)
+        """
+        best: dict = {}     # kernel device name -> (rank, alias name)
+
+        def rank(alias: str) -> int:
+            if alias.startswith("ata-"):
+                return 0
+            if alias.startswith("scsi-"):
+                return 1
+            if alias.startswith(("wwn-", "naa.", "eui.")):
+                return 3
+            return 2
+
+        try:
+            aliases = sorted(os.listdir(by_id_dir))
+        except OSError:
+            return []
+        for alias in aliases:
+            if re.search(r"-part\d+$", alias) or alias.startswith(("nvme-", "usb-", "md-", "dm-", "lvm-")):
+                continue
+            dev = os.path.basename(os.path.realpath(os.path.join(by_id_dir, alias)))
+            base = os.path.join(sys_block_dir, dev)
+            # A whole disk is listed in sysfs block dir (partitions are not) and it has a `device` link (md/dm/loop
+            # do not have it).
+            if dev.startswith(("nvme", "sr", "md", "dm-", "loop", "zram")):
+                continue
+            if not os.path.isdir(base) or not os.path.exists(os.path.join(base, "device")):
+                continue
+            try:
+                with open(os.path.join(base, "queue", "rotational"), "r", encoding="UTF-8") as f:
+                    rotational = f.read().strip() == "1"
+                with open(os.path.join(base, "removable"), "r", encoding="UTF-8") as f:
+                    removable = f.read().strip() == "1"
+            except OSError:
+                continue
+            if not rotational or removable:
+                continue
+            if dev not in best or rank(alias) < best[dev][0]:
+                best[dev] = (rank(alias), alias)
+        return sorted(os.path.join(by_id_dir, alias) for _, alias in best.values())
 
     def callback_func(self) -> None:
         """Call-back function to execute standby guard."""
@@ -164,9 +249,12 @@ class HdFc(FanController):
             line: str  # One line.
             found: bool  # Temperature value was found.
 
-            # Read disk temperature with calling `smartctl -a /dev/...` command.
+            # Read disk temperature with calling `smartctl -n standby -a /dev/...` command.
+            # PATCH: `-n standby` makes smartctl skip a disk in STANDBY/SLEEP mode instead of waking it up.
             try:
-                r = self._exec_smartctl(["-a", self.hd_device_names[index]])
+                r = self._exec_smartctl(["-n", "standby", "-a", self.hd_device_names[index]])
+                if SMARTCTL_STANDBY_RE.search(str(r.stdout) + str(r.stderr)):
+                    raise DiskStandby(self.hd_device_names[index])
                 # Parse the output of `smartctl` command.
                 output_lines = str(r.stdout).splitlines()
                 found = False
@@ -214,6 +302,115 @@ class HdFc(FanController):
                               f"(disk={self.hd_device_names[index]})!") from e
 
         return value
+
+    def _last_known_temp(self, index: int) -> float:
+        """PATCH: last known temperature of a disk (0.0 if there is none), used for display only."""
+        if index < len(self.last_per_device_temps):
+            return self.last_per_device_temps[index]
+        return 0.0
+
+    def _log_hd_state(self, state: str, level: int, text: str) -> None:
+        """PATCH: log a "no usable temperature" state only when it changes."""
+        if state != self._hd_state:
+            self._hd_state = state
+            self.log.msg(level, text)
+
+    def get_temp(self) -> float:
+        """PATCH: aggregated temperature of the disks, tolerant to sleeping and missing disks.
+
+        * A disk in STANDBY/SLEEP mode is not read (no wake-up) and it is left out of the calculation.
+        * A failed read reuses the last good value while the `error_tolerance` budget allows it, after that
+          the disk is left out of the calculation (instead of stopping the service) and it is tried again at
+          every poll, so it comes back automatically.
+        * No usable temperature at all: all disks are asleep or removed -> the minimum temperature (lowest fan
+          level), disks that exist but cannot be read -> the maximum temperature (fail-safe, highest fan level).
+
+        Returns:
+            float: aggregated temperature value (C)
+        """
+        temps: List[float] = []         # Valid readings used for the calculation.
+        per_device: List[float] = []    # Value published for every disk (last known value if not read).
+
+        # Per-disk state is normally created in __init__(), this keeps a controller built without it working.
+        if len(getattr(self, "_standby", [])) != self.count:
+            self._standby = [False] * self.count
+            self._missing = [False] * self.count
+            self._hd_state = ""
+
+        for i in range(self.count):
+            name = self.hd_device_names[i]
+            try:
+                temp = self._get_nth_temp(i)
+            except DiskStandby:
+                if not self._standby[i]:
+                    self.log.msg(Log.LOG_INFO, f"{self.name}: disk is in STANDBY, not read ({name})")
+                self._standby[i] = True
+                self._temp_read_errors[i] = 0
+                if self._missing[i]:
+                    self._missing[i] = False
+                per_device.append(self._last_known_temp(i))
+                continue
+            except (OSError, ValueError, IndexError, RuntimeError) as e:
+                self._standby[i] = False
+                self._temp_read_errors[i] += 1
+                self._temp_read_errors_total[i] += 1
+                errors = self._temp_read_errors[i]
+                if (not self._missing[i] and i < len(self.last_per_device_temps)
+                        and errors <= self.config.error_tolerance):
+                    temp = self.last_per_device_temps[i]
+                    self.log.msg(Log.LOG_ERROR, f"{self.name}: temperature read failed, reusing {temp:.1f}C "
+                                 f"(device={name}, {errors}/{self.config.error_tolerance}): {e}")
+                    temps.append(temp)
+                    per_device.append(temp)
+                else:
+                    if not self._missing[i]:
+                        self._missing[i] = True
+                        self.log.msg(Log.LOG_ERROR, f"{self.name}: disk is unreadable, excluded from the fan "
+                                     f"control until it responds again (device={name}): {e}")
+                    per_device.append(self._last_known_temp(i))
+                continue
+            # Successful read.
+            if self._missing[i]:
+                self._missing[i] = False
+                self.log.msg(Log.LOG_INFO, f"{self.name}: disk is readable again ({name})")
+            elif self._standby[i]:
+                self.log.msg(Log.LOG_INFO, f"{self.name}: disk woke up from STANDBY ({name})")
+            elif self._temp_read_errors[i]:
+                self.log.msg(Log.LOG_INFO, f"{self.name}: temperature read recovered after "
+                             f"{self._temp_read_errors[i]} failure(s) (device={name})")
+            self._standby[i] = False
+            self._temp_read_errors[i] = 0
+            temps.append(temp)
+            per_device.append(temp)
+
+        self.last_per_device_temps = per_device
+
+        if temps:
+            self._hd_state = ""
+            if len(temps) == 1:
+                result = temps[0]
+            elif self.config.temp_calc == Config.CALC_MIN:
+                result = min(temps)
+            elif self.config.temp_calc == Config.CALC_MAX:
+                result = max(temps)
+            else:
+                result = sum(temps) / len(temps)
+        elif any(self._missing[i] and os.path.exists(self.hd_device_names[i]) for i in range(self.count)):
+            # There are disks that exist but cannot be read: temperature unknown, be safe.
+            result = self.config.max_temp
+            self._log_hd_state("failsafe", Log.LOG_ERROR,
+                               f"{self.name}: no disk temperature can be read, using the maximum temperature "
+                               f"({result}C) as a fail-safe")
+        else:
+            # All disks are asleep or removed: nothing produces heat.
+            result = self.config.min_temp
+            self._log_hd_state("idle", Log.LOG_INFO,
+                               f"{self.name}: all disks are in STANDBY or missing, using the minimum temperature "
+                               f"({result}C)")
+        if self.log.log_level >= Log.LOG_DEBUG:
+            self.log.msg(Log.LOG_DEBUG, f"{self.name}: per-device temps={[f'{t:.1f}' for t in per_device]} "
+                         f"used={len(temps)}/{self.count} result={result:.1f}C")
+        return result
 
     def get_standby_state_str(self) -> str:
         """Get a string representing the power state of the HD array with a character.
