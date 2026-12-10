@@ -33,14 +33,17 @@ class PromqlFc(FanController):
     Series that are not usable are omitted from the calculation:
       * a sample older than `max_age` (checked with a second `timestamp(<query>)` query),
       * a value that is not a finite number.
-    If no series is usable (or the server cannot be reached) the controller *holds*: the fan level stays the same
-    until usable temperature data come back. Before the first successful read nothing has been applied yet.
+    If no series is usable (empty result, or the server cannot be reached) the controller *holds* the fan level for
+    `error_tolerance` polls. If there is still no data after that, `no_data=max` (default) applies the maximum fan
+    level of the section (`no_data=hold` keeps holding). Usable data end the fail-safe at once. Before the first
+    successful read nothing has been applied yet.
 
-    Note on `max_age`: `timestamp()` reports the real sample time for a plain series selector, e.g.
-    `ipmi_sensor_value{name="cpu_temp"}`. If the query aggregates or calculates (`max(...)`, `x - 273.15`) the
-    reported age depends on the server and cannot be trusted (it can look fresh, or wrongly old). Use a selector
-    and let the controller aggregate with `temp_calc`, or disable the check with `max_age=0` for such a query.
-    `max_age` must be larger than the scrape interval of the metric plus its collection delay.
+    To make the query tolerant to gaps in the stored data (e.g. a collector that writes every 5 minutes), let the
+    query look back in time instead of using `max_age`: `last_over_time(<selector>[10m])` returns the last sample
+    of every series within the window, so the window is the maximum age. `max_age` is an optional extra check
+    for plain selectors (and for `last_over_time` of a selector on VictoriaMetrics). Its value must be larger than
+    the collection interval plus the collection delay, and the reported age of an aggregating query cannot be
+    trusted, so use `max_age=0` for such a query.
     """
 
     config: PromqlConfig
@@ -49,6 +52,7 @@ class PromqlFc(FanController):
     series_labels: List[str]        # Labels of the series used in the last successful read
     _state: str                     # Last logged "no usable data" reason (to log only changes)
     _omitted: str                   # Last logged list of omitted series (to log only changes)
+    _no_data_polls: int             # Consecutive polls without usable data
 
     def __init__(self, log: Log, ipmi: Ipmi, cfg: PromqlConfig) -> None:
         """Initialize the PromQL fan controller class.
@@ -67,6 +71,7 @@ class PromqlFc(FanController):
         self.series_labels = []
         self._state = ""
         self._omitted = ""
+        self._no_data_polls = 0
         self.log = log                  # Needed by get_temp() that the base class calls during initialization.
 
         # Initialize FanController class (the number of devices changes at runtime with the series count).
@@ -78,6 +83,7 @@ class PromqlFc(FanController):
             self.log.msg(Log.LOG_CONFIG, f"   query = {cfg.query}")
             self.log.msg(Log.LOG_CONFIG, f"   timeout = {cfg.timeout}")
             self.log.msg(Log.LOG_CONFIG, f"   max_age = {cfg.max_age}")
+            self.log.msg(Log.LOG_CONFIG, f"   no_data = {cfg.no_data}")
 
     def device_names(self) -> List[str]:
         """Return labels of the series of the last successful read, matching last_per_device_temps."""
@@ -99,8 +105,12 @@ class PromqlFc(FanController):
         url = f"{self.config.url}/api/v1/query?{urllib.parse.urlencode({'query': expression})}"
         request = urllib.request.Request(url, headers={"Accept": "application/json"})
         # The URL scheme is validated (http/https only) in Config.
-        with urllib.request.urlopen(request, timeout=self.config.timeout) as response:  # nosec B310
-            body = response.read(MAX_RESPONSE_SIZE + 1)
+        try:
+            with urllib.request.urlopen(request, timeout=self.config.timeout) as response:  # nosec B310
+                body = response.read(MAX_RESPONSE_SIZE + 1)
+        except urllib.error.HTTPError as e:
+            e.close()       # An HTTPError is also the response: release its socket right away.
+            raise
         if len(body) > MAX_RESPONSE_SIZE:
             raise ValueError("response is too big")
         try:
@@ -186,6 +196,28 @@ class PromqlFc(FanController):
         return [",".join(f"{k}={labels.get(k, '')}" for k in differing) or self._series_name(labels)
                 for labels, _ in series]
 
+    def _no_data(self, error: Optional[Exception]) -> Optional[float]:
+        """Handle a poll without any usable series.
+
+        The fan level is held for `error_tolerance` polls. After that, `no_data=max` returns the highest
+        temperature of the LUT, so the controller applies its maximum fan level, `no_data=hold` keeps holding.
+
+        Args:
+            error (Optional[Exception]): the error of the query, None if it succeeded with no usable series
+
+        Returns:
+            Optional[float]: temperature to use (the maximum one for the fail-safe), or None to hold the level
+        """
+        self._no_data_polls += 1
+        reason = f"query failed: {error}" if error is not None else "the query returned no usable temperature"
+        if self.config.no_data == "max" and self._no_data_polls > self.config.error_tolerance:
+            self._log_state("failsafe", Log.LOG_ERROR,
+                            f"{self.name}: {reason}; no usable data for {self._no_data_polls} polls, "
+                            f"applying the maximum fan level")
+            return 100.0    # The last entry of the 101-element LUT (levels_lut may not exist yet at startup).
+        self._log_state("hold", Log.LOG_ERROR, f"{self.name}: {reason}, holding the fan level")
+        return None
+
     def get_temp(self) -> Optional[float]:
         """Get the aggregated temperature of the usable series using the configured calculation method.
 
@@ -195,15 +227,15 @@ class PromqlFc(FanController):
         """
         try:
             series = self._read_series()
+            error = None
         except (OSError, ValueError, http.client.HTTPException) as e:
-            self._log_state("error", Log.LOG_ERROR, f"{self.name}: query failed, holding the fan level: {e}")
-            return None
+            series = []
+            error = e
         if not series:
-            self._log_state("no-data", Log.LOG_ERROR,
-                            f"{self.name}: the query returned no usable temperature, holding the fan level")
-            return None
-        if self._state:
+            return self._no_data(error)
+        if self._no_data_polls:
             self.log.msg(Log.LOG_INFO, f"{self.name}: usable temperature data are available again")
+            self._no_data_polls = 0
             self._state = ""
 
         temps = [value for _, value in series]

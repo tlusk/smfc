@@ -176,11 +176,12 @@ class PromqlConfig:
     min_level: int              # Minimum fan level (0..100%)
     max_level: int              # Maximum fan level (0..100%)
     smoothing: int              # Moving average window size for temperature readings (1=disabled)
-    error_tolerance: int        # Not used by this controller (a failed query holds the fan level)
+    error_tolerance: int        # Consecutive polls without usable data tolerated before the no_data action
     url: str                    # Base URL of the Prometheus-compatible server (e.g. 'http://host:9090')
     query: str                  # PromQL query returning the temperature(s) in C
     timeout: float              # Timeout of one HTTP request (sec)
     max_age: float              # Samples older than this are ignored (sec, 0 = check disabled)
+    no_data: str                # Action when there is no usable data for longer than error_tolerance polls
     control_function: List[Tuple[int, int]] = field(default_factory=list)  # (T,L) breakpoints, empty = legacy
 
 
@@ -272,6 +273,7 @@ class Config:
     CV_PROMQL_QUERY: str = "query"          # PromQL query returning temperature(s)
     CV_PROMQL_TIMEOUT: str = "timeout"      # Timeout of one HTTP request
     CV_PROMQL_MAX_AGE: str = "max_age"      # Maximum age of a sample
+    CV_PROMQL_NO_DATA: str = "no_data"      # Action without usable data: hold or max
 
     # AMD temperature sensor key names (for rocm-smi output parsing)
     CV_AMD_TEMP_JUNCTION: str = "Temperature (Sensor junction) (C)"
@@ -385,7 +387,9 @@ class Config:
     DV_PROMQL_SMOOTHING: int = 1
     DV_PROMQL_ERROR_TOLERANCE: int = 3
     DV_PROMQL_TIMEOUT: float = 5.0
-    DV_PROMQL_MAX_AGE: float = 120.0
+    DV_PROMQL_MAX_AGE: float = 0.0
+    DV_PROMQL_NO_DATA: str = "max"
+    PROMQL_NO_DATA_VALUES: tuple = ("hold", "max")
 
     # Default values — [PCI] section
     DV_PCI_STEPS: int = 6
@@ -989,6 +993,9 @@ class Config:
             max_age = parser[s].getfloat(self.CV_PROMQL_MAX_AGE, fallback=self.DV_PROMQL_MAX_AGE)
             if max_age < 0:
                 raise ValueError(f"[{s}] invalid value: {self.CV_PROMQL_MAX_AGE} < 0")
+            no_data = parser[s].get(self.CV_PROMQL_NO_DATA, self.DV_PROMQL_NO_DATA).strip().lower()
+            if no_data not in self.PROMQL_NO_DATA_VALUES:
+                raise ValueError(f"[{s}] invalid value: {self.CV_PROMQL_NO_DATA} ({no_data})")
             steps = parser[s].getint(self.CV_STEPS, fallback=self.DV_PROMQL_STEPS)
             cfg = PromqlConfig(
                 section=s,
@@ -1003,11 +1010,12 @@ class Config:
                 min_level=parser[s].getint(self.CV_MIN_LEVEL, fallback=self.DV_PROMQL_MIN_LEVEL),
                 max_level=parser[s].getint(self.CV_MAX_LEVEL, fallback=self.DV_PROMQL_MAX_LEVEL),
                 smoothing=parser[s].getint(self.CV_SMOOTHING, fallback=self.DV_PROMQL_SMOOTHING),
-                error_tolerance=self.DV_PROMQL_ERROR_TOLERANCE,
+                error_tolerance=parser[s].getint(self.CV_ERROR_TOLERANCE, fallback=self.DV_PROMQL_ERROR_TOLERANCE),
                 url=url.rstrip("/"),
                 query=query,
                 timeout=timeout,
                 max_age=max_age,
+                no_data=no_data,
                 control_function=self._read_control_function(parser, s, steps),
             )
             self._validate_fan_controller_config(cfg, s)

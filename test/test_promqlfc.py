@@ -112,7 +112,7 @@ class TestPromqlFc:
     def test_holds_when_nothing_usable(self, prom, mocker: MockerFixture):
         """If all series are omitted, get_temp() returns None and run() leaves the fan level untouched."""
         prom.series = [s("a", 70)]
-        fc = build_fc(prom)
+        fc = build_fc(prom, max_age=120, no_data="hold")
         mock_set = MagicMock()
         mocker.patch("smfc.FanController.set_fan_level", mock_set)
         fc.last_time = time.monotonic() - 100
@@ -141,7 +141,7 @@ class TestPromqlFc:
     def test_holds_when_server_fails(self, prom, failure):
         """A failing server (HTTP error, connection refused, invalid JSON) never raises: the controller holds."""
         prom.series = [s("a", 50)]
-        fc = build_fc(prom)
+        fc = build_fc(prom, error_tolerance=100)
         assert fc.get_temp() == 50
         if failure == "http-500":
             prom.fail = 500
@@ -159,3 +159,51 @@ class TestPromqlFc:
         fc = PromqlFc(Log(Log.LOG_DEBUG, Log.LOG_STDOUT), Ipmi.__new__(Ipmi), cfg)
         assert fc.get_temp() is None
         assert fc.device_names() == []
+
+    def test_failsafe_max_level_without_data(self, prom, mocker: MockerFixture):
+        """With no_data=max the level is held for error_tolerance polls, then the maximum level is applied, and the
+        normal curve is back as soon as data return."""
+        prom.series = [s("a", 31)]
+        fc = build_fc(prom, error_tolerance=2, min_level=10, max_level=60)
+        mock_set = MagicMock()
+        mocker.patch("smfc.FanController.set_fan_level", mock_set)
+
+        def poll():
+            fc.last_time = time.monotonic() - 100
+            fc.run()
+
+        poll()
+        assert fc.last_level == 10 and mock_set.call_count == 1
+        prom.series = []
+        poll()                                  # no data: poll 1, held
+        poll()                                  # poll 2, held
+        assert fc.last_level == 10 and mock_set.call_count == 1
+        poll()                                  # poll 3 > error_tolerance: fail-safe
+        assert fc.last_level == 60 and mock_set.call_count == 2
+        poll()                                  # stays at the maximum, no new command
+        assert mock_set.call_count == 2
+        prom.series = [s("a", 31)]
+        poll()                                  # data are back: the curve decides again
+        assert fc.last_level == 10 and mock_set.call_count == 3
+
+    def test_failsafe_when_server_is_down(self, prom, mocker: MockerFixture):
+        """A server that goes down is handled like an empty result (hold, then the maximum level)."""
+        prom.series = [s("a", 31)]
+        fc = build_fc(prom, error_tolerance=1, min_level=10, max_level=60)
+        mocker.patch("smfc.FanController.set_fan_level", MagicMock())
+        fc.config.url = "http://127.0.0.1:1"
+        fc.config.timeout = 1
+        assert fc.get_temp() is None            # poll 1: held
+        assert fc.get_temp() == 100.0           # poll 2 > error_tolerance: fail-safe
+
+    def test_no_data_hold_never_applies_max(self, prom):
+        """With no_data=hold the controller holds for ever."""
+        prom.series = []
+        fc = build_fc(prom, error_tolerance=0, no_data="hold")
+        assert all(fc.get_temp() is None for _ in range(5))
+
+    def test_failsafe_with_zero_tolerance_at_startup(self):
+        """error_tolerance=0 must not break the initialization (the LUT does not exist yet)."""
+        cfg = create_promql_config(url="http://127.0.0.1:1", timeout=1, error_tolerance=0)
+        fc = PromqlFc(Log(Log.LOG_DEBUG, Log.LOG_STDOUT), Ipmi.__new__(Ipmi), cfg)
+        assert fc.get_temp() == 100.0

@@ -2399,6 +2399,9 @@ class TestPromqlConfigParsing:
         assert p.query == 'ipmi_sensor_value{name="cpu_temp"}'
         assert (p.max_age, p.timeout, p.temp_calc) == (60.0, 3.0, Config.CALC_MAX)
         assert p.polling == Config.DV_PROMQL_POLLING and p.steps == Config.DV_PROMQL_STEPS
+        assert (p.no_data, p.error_tolerance) == ("max", Config.DV_PROMQL_ERROR_TOLERANCE)
+        assert Config(create_config_file(self.VALID + "no_data = HOLD\nerror_tolerance = 5\n")).promql[0].no_data \
+            == "hold"
 
     def test_defaults_and_multiple_sections(self, create_config_file):
         """[PromQL] and [PromQL:N] sections are all parsed, a disabled section needs no parameters."""
@@ -2417,6 +2420,8 @@ class TestPromqlConfigParsing:
         ('query = ipmi_sensor_value{name="cpu_temp"}\n', "", "query"),
         ("enabled = 1\n", "enabled = 1\ntimeout = 0\n", "timeout"),
         ("enabled = 1\n", "enabled = 1\nmax_age = -1\n", "max_age"),
+        ("enabled = 1\n", "enabled = 1\nno_data = zero\n", "no_data"),
+        ("enabled = 1\n", "enabled = 1\nerror_tolerance = -1\n", "error_tolerance"),
     ])
     def test_invalid(self, create_config_file, old, new, message):
         """Invalid or missing parameters of an enabled section are rejected."""
