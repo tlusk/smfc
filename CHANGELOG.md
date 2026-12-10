@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added (fork)
+- **`[PromQL]` fan controller (`[PromQL:0]`, `[PromQL:1]` ...).** The temperature(s) come from a PromQL instant query sent to a Prometheus-compatible server, so a VM can use the sensors of the BMC (`ipmi_sensor_value`) or disks (`smart_device_temp_c`) that are stored there. Series older than `max_age=` or not finite are omitted; if nothing is usable or the server fails, the fan level stays the same.
 - **`[HD] hd_names=` can be empty: the rotational disks in `/dev/disk/by-id` are discovered automatically.** One alias is used per disk (`ata-`, then `scsi-`, then others, `wwn-` last). Partitions, SSDs, NVMe, USB, removable and md/dm devices are skipped.
 - **`docker/Dockerfile-alpine-local` builds the image from the local source tree.**
 

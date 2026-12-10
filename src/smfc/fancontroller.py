@@ -423,6 +423,10 @@ class FanController:
             # Step 2: read the temperature, apply smoothing, and check the sensitivity gap.
             self.callback_func()
             raw_temp = self.get_temp()
+            if raw_temp is None:
+                # The controller has no usable temperature (e.g. PromQL query failed or all samples are too old):
+                # keep the current fan level untouched until the next poll.
+                return
             self._temp_history.append(raw_temp)
             current_temp = sum(self._temp_history) / len(self._temp_history)
             if self.log.log_level >= Log.LOG_DEBUG:

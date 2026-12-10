@@ -162,6 +162,29 @@ class PciConfig:
 
 
 @dataclass
+class PromqlConfig:
+    """Configuration for PromQL fan controller (temperatures come from a Prometheus-compatible server)."""
+    section: str                # Section name used for logging (e.g. "PromQL", "PromQL:1")
+    enabled: bool               # Fan controller enabled
+    ipmi_zone: List[int]        # IPMI zone(s) assigned to the controller
+    temp_calc: int              # Temperature calculation method (0-min, 1-avg, 2-max)
+    steps: int                  # Discrete steps in temperatures and fan levels
+    sensitivity: float          # Temperature change to activate fan controller (C)
+    polling: float              # Polling interval to read temperature (sec)
+    min_temp: float             # Minimum temperature value (C)
+    max_temp: float             # Maximum temperature value (C)
+    min_level: int              # Minimum fan level (0..100%)
+    max_level: int              # Maximum fan level (0..100%)
+    smoothing: int              # Moving average window size for temperature readings (1=disabled)
+    error_tolerance: int        # Not used by this controller (a failed query holds the fan level)
+    url: str                    # Base URL of the Prometheus-compatible server (e.g. 'http://host:9090')
+    query: str                  # PromQL query returning the temperature(s) in C
+    timeout: float              # Timeout of one HTTP request (sec)
+    max_age: float              # Samples older than this are ignored (sec, 0 = check disabled)
+    control_function: List[Tuple[int, int]] = field(default_factory=list)  # (T,L) breakpoints, empty = legacy
+
+
+@dataclass
 class ConstConfig:
     """Configuration for CONST fan controller."""
     section: str            # Section name used for logging (e.g. "CONST", "CONST:1")
@@ -190,6 +213,7 @@ class Config:
     CS_GPU: str = "GPU"         # [GPU] section name
     CS_NPU: str = "NPU"         # [NPU] section name
     CS_PCI: str = "PCI"         # [PCI] section name
+    CS_PROMQL: str = "PromQL"   # [PromQL] section name
     CS_CONST: str = "CONST"     # [CONST] section name
     CS_EXPORTER: str = "Exporter"   # [Exporter] section name
 
@@ -242,6 +266,12 @@ class Config:
     CV_PCI_ID: str = "pci_id"                   # PCI vendor:device ID of the card model
     CV_PCI_DRIVER: str = "pci_driver"           # PCI driver name serving the cards
     CV_PCI_TEMP_SENSOR: str = "temp_sensor"     # HWMON sensor index to read
+
+    # [PromQL] section variable names
+    CV_PROMQL_URL: str = "url"              # Base URL of the Prometheus-compatible server
+    CV_PROMQL_QUERY: str = "query"          # PromQL query returning temperature(s)
+    CV_PROMQL_TIMEOUT: str = "timeout"      # Timeout of one HTTP request
+    CV_PROMQL_MAX_AGE: str = "max_age"      # Maximum age of a sample
 
     # AMD temperature sensor key names (for rocm-smi output parsing)
     CV_AMD_TEMP_JUNCTION: str = "Temperature (Sensor junction) (C)"
@@ -344,6 +374,19 @@ class Config:
     DV_NPU_DEVICE_IDS: str = "0"
     DV_NPU_SMI_PATH: str = "npu-smi"
 
+    # Default values — [PromQL] section
+    DV_PROMQL_STEPS: int = 6
+    DV_PROMQL_SENSITIVITY: float = 2.0
+    DV_PROMQL_POLLING: float = 10.0
+    DV_PROMQL_MIN_TEMP: float = 30.0
+    DV_PROMQL_MAX_TEMP: float = 60.0
+    DV_PROMQL_MIN_LEVEL: int = 35
+    DV_PROMQL_MAX_LEVEL: int = 100
+    DV_PROMQL_SMOOTHING: int = 1
+    DV_PROMQL_ERROR_TOLERANCE: int = 3
+    DV_PROMQL_TIMEOUT: float = 5.0
+    DV_PROMQL_MAX_AGE: float = 120.0
+
     # Default values — [PCI] section
     DV_PCI_STEPS: int = 6
     DV_PCI_SENSITIVITY: float = 2.0
@@ -373,6 +416,7 @@ class Config:
     gpu: List[GpuConfig]        # List of GPU fan controller configurations
     npu: List[NpuConfig]        # List of NPU fan controller configurations
     pci: List[PciConfig]        # List of PCI fan controller configurations
+    promql: List[PromqlConfig]  # List of PromQL fan controller configurations
     const: List[ConstConfig]    # List of CONST fan controller configurations
     exporter: ExporterConfig    # HTTP exporter configuration
 
@@ -400,6 +444,8 @@ class Config:
         self._validate_no_duplicate_zones(self.npu)
         self.pci = self._parse_pci_sections(parser)
         self._validate_no_duplicate_zones(self.pci)
+        self.promql = self._parse_promql_sections(parser)
+        self._validate_no_duplicate_zones(self.promql)
         self.const = self._parse_const_sections(parser)
         self._validate_no_duplicate_zones(self.const)
         self.exporter = self._parse_exporter(parser)
@@ -907,6 +953,61 @@ class Config:
                 pci_id=pci_id,
                 pci_driver=pci_driver,
                 temp_sensor=temp_sensor,
+                control_function=self._read_control_function(parser, s, steps),
+            )
+            self._validate_fan_controller_config(cfg, s)
+            result.append(cfg)
+        return result
+
+    def _parse_promql_sections(self, parser: ConfigParser) -> List[PromqlConfig]:
+        """Parse [PromQL], [PromQL:0], [PromQL:1] ... sections. The temperature(s) of a section come from the
+        result of a PromQL query sent to a Prometheus-compatible server (Prometheus, VictoriaMetrics, ...).
+        Args:
+            parser (ConfigParser): configuration parser
+        Returns:
+            List[PromqlConfig]: list of parsed PromQL configurations
+        Raises:
+            ValueError: invalid configuration parameters
+        """
+        result = []
+        for s in self._get_sections(parser, self.CS_PROMQL):
+            enabled = parser[s].getboolean(self.CV_ENABLED, fallback=False)
+            # There is no sensible default for the zone: the section can be a CPU, a disk or anything else.
+            zone_str = parser[s].get(self.CV_IPMI_ZONE, "").strip()
+            if enabled and not zone_str:
+                raise ValueError(f"[{s}] {self.CV_IPMI_ZONE} is not specified")
+            url = parser[s].get(self.CV_PROMQL_URL, "").strip()
+            # Only plain HTTP(S) is accepted (urllib would also open file:// and ftp:// URLs).
+            if enabled and not re.match(r"^https?://[^\s/]+", url):
+                raise ValueError(f"[{s}] invalid value: {self.CV_PROMQL_URL} ({url})")
+            query = parser[s].get(self.CV_PROMQL_QUERY, "").strip()
+            if enabled and not query:
+                raise ValueError(f"[{s}] {self.CV_PROMQL_QUERY} is not specified")
+            timeout = parser[s].getfloat(self.CV_PROMQL_TIMEOUT, fallback=self.DV_PROMQL_TIMEOUT)
+            if timeout <= 0:
+                raise ValueError(f"[{s}] invalid value: {self.CV_PROMQL_TIMEOUT} <= 0")
+            max_age = parser[s].getfloat(self.CV_PROMQL_MAX_AGE, fallback=self.DV_PROMQL_MAX_AGE)
+            if max_age < 0:
+                raise ValueError(f"[{s}] invalid value: {self.CV_PROMQL_MAX_AGE} < 0")
+            steps = parser[s].getint(self.CV_STEPS, fallback=self.DV_PROMQL_STEPS)
+            cfg = PromqlConfig(
+                section=s,
+                enabled=enabled,
+                ipmi_zone=self.parse_ipmi_zones(zone_str) if zone_str else [],
+                temp_calc=parser[s].getint(self.CV_TEMP_CALC, fallback=self.CALC_AVG),
+                steps=steps,
+                sensitivity=parser[s].getfloat(self.CV_SENSITIVITY, fallback=self.DV_PROMQL_SENSITIVITY),
+                polling=parser[s].getfloat(self.CV_POLLING, fallback=self.DV_PROMQL_POLLING),
+                min_temp=parser[s].getfloat(self.CV_MIN_TEMP, fallback=self.DV_PROMQL_MIN_TEMP),
+                max_temp=parser[s].getfloat(self.CV_MAX_TEMP, fallback=self.DV_PROMQL_MAX_TEMP),
+                min_level=parser[s].getint(self.CV_MIN_LEVEL, fallback=self.DV_PROMQL_MIN_LEVEL),
+                max_level=parser[s].getint(self.CV_MAX_LEVEL, fallback=self.DV_PROMQL_MAX_LEVEL),
+                smoothing=parser[s].getint(self.CV_SMOOTHING, fallback=self.DV_PROMQL_SMOOTHING),
+                error_tolerance=self.DV_PROMQL_ERROR_TOLERANCE,
+                url=url.rstrip("/"),
+                query=query,
+                timeout=timeout,
+                max_age=max_age,
                 control_function=self._read_control_function(parser, s, steps),
             )
             self._validate_fan_controller_config(cfg, s)

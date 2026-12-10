@@ -2383,3 +2383,49 @@ class TestDuplicateZoneValidation:
 
 
 # End.
+
+
+class TestPromqlConfigParsing:
+    """Unit tests for the [PromQL] section parser inside Config.__init__()."""
+
+    VALID = ("[Ipmi]\n[PromQL:0]\nenabled = 1\nipmi_zone = 0\nurl = http://prom:9090/\n"
+             "query = ipmi_sensor_value{name=\"cpu_temp\"}\n")
+
+    def test_full_section(self, create_config_file):
+        """A complete section is parsed, the trailing slash of the URL is removed and the defaults are applied."""
+        cfg = Config(create_config_file(self.VALID + "max_age = 60\ntimeout = 3\ntemp_calc = 2\n"))
+        p = cfg.promql[0]
+        assert (p.section, p.enabled, p.ipmi_zone, p.url) == ("PromQL:0", True, [0], "http://prom:9090")
+        assert p.query == 'ipmi_sensor_value{name="cpu_temp"}'
+        assert (p.max_age, p.timeout, p.temp_calc) == (60.0, 3.0, Config.CALC_MAX)
+        assert p.polling == Config.DV_PROMQL_POLLING and p.steps == Config.DV_PROMQL_STEPS
+
+    def test_defaults_and_multiple_sections(self, create_config_file):
+        """[PromQL] and [PromQL:N] sections are all parsed, a disabled section needs no parameters."""
+        text = (self.VALID + "[PromQL]\nenabled = 0\n[PromQL:1]\nenabled = 1\nipmi_zone = 1\n"
+                "url = https://p\nquery = x\n")
+        cfg = Config(create_config_file(text))
+        assert [p.section for p in cfg.promql] == ["PromQL", "PromQL:0", "PromQL:1"]
+        assert cfg.promql[0].enabled is False
+        assert cfg.promql[2].max_age == Config.DV_PROMQL_MAX_AGE
+
+    @pytest.mark.parametrize("old, new, message", [
+        ("ipmi_zone = 0\n", "", "ipmi_zone"),
+        ("url = http://prom:9090/\n", "", "url"),
+        ("url = http://prom:9090/\n", "url = file:///etc/passwd\n", "url"),
+        ("url = http://prom:9090/\n", "url = ftp://prom\n", "url"),
+        ('query = ipmi_sensor_value{name="cpu_temp"}\n', "", "query"),
+        ("enabled = 1\n", "enabled = 1\ntimeout = 0\n", "timeout"),
+        ("enabled = 1\n", "enabled = 1\nmax_age = -1\n", "max_age"),
+    ])
+    def test_invalid(self, create_config_file, old, new, message):
+        """Invalid or missing parameters of an enabled section are rejected."""
+        with pytest.raises(ValueError) as exc_info:
+            Config(create_config_file(self.VALID.replace(old, new)))
+        assert message in str(exc_info.value)
+
+    def test_duplicate_zone(self, create_config_file):
+        """Two enabled PromQL sections cannot share an IPMI zone."""
+        text = self.VALID + "[PromQL:1]\nenabled = 1\nipmi_zone = 0\nurl = http://p\nquery = x\n"
+        with pytest.raises(ValueError):
+            Config(create_config_file(text))

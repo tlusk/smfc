@@ -292,3 +292,21 @@ def create_const_config(section="CONST", enabled=False, ipmi_zone=None, polling=
 
 
 # End.
+
+
+def create_promql_config(section="PromQL", enabled=True, ipmi_zone=None, temp_calc=Config.CALC_AVG,
+                         steps=Config.DV_PROMQL_STEPS, sensitivity=Config.DV_PROMQL_SENSITIVITY,
+                         polling=Config.DV_PROMQL_POLLING, min_temp=Config.DV_PROMQL_MIN_TEMP,
+                         max_temp=Config.DV_PROMQL_MAX_TEMP, min_level=Config.DV_PROMQL_MIN_LEVEL,
+                         max_level=Config.DV_PROMQL_MAX_LEVEL, smoothing=Config.DV_PROMQL_SMOOTHING,
+                         error_tolerance=Config.DV_PROMQL_ERROR_TOLERANCE, url="http://127.0.0.1:9090",
+                         query="temp", timeout=Config.DV_PROMQL_TIMEOUT, max_age=Config.DV_PROMQL_MAX_AGE,
+                         control_function=None):
+    """Factory function to create PromqlConfig instances for testing without needing a config file."""
+    from smfc.config import PromqlConfig  # pylint: disable=import-outside-toplevel
+    zones = ipmi_zone if ipmi_zone is not None else [0]
+    return PromqlConfig(section=section, enabled=enabled, ipmi_zone=zones, temp_calc=temp_calc, steps=steps,
+                        sensitivity=sensitivity, polling=polling, min_temp=min_temp, max_temp=max_temp,
+                        min_level=min_level, max_level=max_level, smoothing=smoothing,
+                        error_tolerance=error_tolerance, url=url, query=query, timeout=timeout, max_age=max_age,
+                        control_function=control_function if control_function is not None else [])

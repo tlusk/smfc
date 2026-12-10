@@ -23,6 +23,7 @@ from smfc.ipmi import Ipmi
 from smfc.log import Log
 from smfc.nvmefc import NvmeFc
 from smfc.pcifc import PciFc
+from smfc.promqlfc import PromqlFc
 
 
 # Exit codes (aligned with the service: 6=config, 8=ipmi, 9=udev).
@@ -193,6 +194,15 @@ def _construct_controllers(log: Log, cfg: Config, ipmi: Ipmi, udevc: Optional[Co
         except Exception as e:  # pylint: disable=broad-except
             entries.append((pci_cfg.section, "pci", None, str(e)))
 
+    for promql_cfg in cfg.promql:
+        if not promql_cfg.enabled:
+            continue
+        try:
+            controller = PromqlFc(log, ipmi, promql_cfg)
+            entries.append((promql_cfg.section, "promql", controller, None))
+        except Exception as e:  # pylint: disable=broad-except
+            entries.append((promql_cfg.section, "promql", None, str(e)))
+
     for const_cfg in cfg.const:
         if not const_cfg.enabled:
             continue
@@ -251,7 +261,7 @@ def _display_device_name(name: str, type_label: str) -> str:
 
     Args:
         name (str): the raw device name (path or label)
-        type_label (str): controller type ("hd" / "nvme" / "cpu" / "gpu" / "npu" / "pci" / "const")
+        type_label (str): controller type ("hd" / "nvme" / "cpu" / "gpu" / "npu" / "pci" / "promql" / "const")
 
     Returns:
         str: display-friendly name

@@ -46,7 +46,7 @@ can be adjusted with IPMI raw commands (read [more details here](https://forums.
 
 Key features:
 
- - Seven independent fan controllers (CPU, HD, NVME, GPU, NPU, PCI, CONST) that can be enabled/disabled and combined freely
+ - Eight independent fan controllers (CPU, HD, NVME, GPU, NPU, PCI, PromQL, CONST) that can be enabled/disabled and combined freely
  - Linear user-defined control function mapping a temperature interval to a fan level interval with configurable discrete steps
  - Advanced multi-segment user-defined control function (via `control_function=`) for arbitrary piecewise-linear fan curves
  - Support for multiple IPMI zones with automatic shared zone arbitration (highest fan level wins)
@@ -194,6 +194,27 @@ The CONST fan controller reads no temperature, so it uses `enabled=`, `ipmi_zone
 | **Other parameters** | `temp_sensor=` |
 | **Docker** | Supported in every image. The driver of the card must be loaded on the **host**, like for the other HWMON-based controllers. |
 | **Need to know** | • The controlled unit is a **HWMON device**, not a card. A card that exposes several HWMON devices counts as several units, and `temp_calc=` aggregates across all of them. A SATA controller with three disks behind it is one card but three units.<br>• `pci_driver=` is the wildcard form: it selects every device the driver serves, so a second card of the same kind joins the section at the next `smfc` restart with no configuration change.<br>• All addresses of a `pci_address=` list must be the same model. `smfc` stops at startup otherwise.<br>• **One section covers one kind of PCI device**, because a section has one temperature window and one `temp_sensor=`. Two kinds, e.g. a network card and a storage controller, need two sections, and two sections of the same controller need two different IPMI zones (see [chapter 1.4](https://github.com/petersulyok/smfc/blob/main/README.md#14-multiple-fan-curves-per-ipmi-zone)).<br>• A card can expose several sensors, and `temp_sensor=` picks one by index. An Aquantia AQC107 reports the PHY temperature in `temp1_input` and the MAC temperature in `temp2_input`. List the labels of your machine with `cat /sys/class/hwmon/hwmon*/temp*_label`.<br>• Not every PCI device has a HWMON temperature. The proprietary Nvidia driver exposes none (use the GPU fan controller), and some Wi-Fi cards report through the `thermal` subsystem instead, which is outside the PCI tree. `smfc` stops at startup and names the device in that case.<br>• The default `temp_calc=2` (maximum) differs from every other controller, so the hottest card of the section drives the fans. |
+
+##### 1.2.6a PromQL fan controller (fork)
+
+| | |
+|---|---|
+| **Target devices** | Anything whose temperature is stored in a Prometheus-compatible server (Prometheus, VictoriaMetrics, ...): the CPU sensor of the BMC (`ipmi_sensor_value`), disks (`smart_device_temp_c`), a room sensor. Useful where the sensors cannot be read directly, e.g. in a VM. |
+| **Temperature source** | The result of a PromQL instant query (`GET /api/v1/query`). Every returned series is one temperature in C, and `temp_calc=` (minimum, average, maximum) combines them. |
+| **Parameters** | `url=`, `query=`, `ipmi_zone=` (all three required), `timeout=` (default 5 s), `max_age=` (default 120 s), plus the common curve parameters (`temp_calc=`, `polling=`, `steps=`, `min_temp=`, `max_temp=`, `min_level=`, `max_level=`, `control_function=`, `smoothing=`, `sensitivity=`) |
+| **Sections** | `[PromQL]`, `[PromQL:0]`, `[PromQL:1]` ... -- every section has its own query and its own IPMI zone |
+| **Docker** | Supported in every image, only network access to the server is needed. No kernel module and no extra tool. |
+| **Need to know** | • A series that is older than `max_age=`, or that is not a finite number, is **omitted**. A disk that sleeps and has no series is omitted the same way.<br>• If **no** series is usable, or the server cannot be reached, the controller **holds**: the fan level stays the same until usable data come back. Before the first successful read no level has been applied, and the BMC fan mode set at startup (FULL) stays in effect.<br>• `max_age=` is checked with a second `timestamp(<query>)` query, which is only reliable for a plain series selector like `ipmi_sensor_value{name="cpu_temp", server="192.168.1.20"}`. For a query with functions or arithmetic, use `max_age=0` and make the query itself robust. `max_age=` must be larger than the scrape interval of the metric plus its collection delay.<br>• The data are as fresh as the scrape interval: a CPU metric collected every minute makes the fans react up to a minute late. Choose the curve accordingly.<br>• Filter the query carefully: a query that matches another machine (e.g. a second BMC) averages both.<br>• The URL is `http://` or `https://` only, and there is no authentication option yet. |
+
+```ini
+[PromQL:0]
+enabled=1
+ipmi_zone=0
+url=http://192.168.1.10:9090
+query=ipmi_sensor_value{name="cpu_temp", server="192.168.1.20"}
+max_age=120
+temp_calc=2
+```
 
 ##### 1.2.7 CONST fan controller
 

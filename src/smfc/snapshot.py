@@ -16,6 +16,7 @@ from smfc.config import PlatformName
 from smfc.ipmi import Ipmi
 from smfc.nvmefc import NvmeFc
 from smfc.pcifc import PciFc
+from smfc.promqlfc import PromqlFc
 
 if TYPE_CHECKING:  # pragma: no cover
     from smfc.service import Service
@@ -27,7 +28,7 @@ SNAPSHOT_SCHEMA_VERSION: int = 1
 def _controller_type_label(controller) -> str:  # pylint: disable=too-many-return-statements
     """Map a controller instance to its short type label used in the JSON schema and metric labels.
 
-    The Service.controllers list is closed: it only holds CpuFc, HdFc, NvmeFc, GpuFc, NpuFc, PciFc, ConstFc.
+    The Service.controllers list is closed: it only holds CpuFc, HdFc, NvmeFc, GpuFc, NpuFc, PciFc, PromqlFc, ConstFc.
     """
     if isinstance(controller, ConstFc):
         return "const"
@@ -41,6 +42,8 @@ def _controller_type_label(controller) -> str:  # pylint: disable=too-many-retur
         return "npu"
     if isinstance(controller, PciFc):
         return "pci"
+    if isinstance(controller, PromqlFc):
+        return "promql"
     assert isinstance(controller, CpuFc), f"unknown controller type: {type(controller).__name__}"
     return "cpu"
 

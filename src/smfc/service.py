@@ -19,6 +19,7 @@ from smfc.fancontroller import FanController
 from smfc.gpufc import GpuFc
 from smfc.npufc import NpuFc
 from smfc.pcifc import PciFc
+from smfc.promqlfc import PromqlFc
 from smfc.cpufc import CpuFc
 from smfc.hdfc import HdFc
 from smfc.nvmefc import NvmeFc
@@ -75,7 +76,7 @@ class Service:
             zones.update(fc.config.ipmi_zone)
         if not zones and hasattr(self, "config"):
             for cfg_list in (self.config.cpu, self.config.hd, self.config.nvme, self.config.gpu,
-                             self.config.npu, self.config.const):
+                             self.config.npu, self.config.pci, self.config.promql, self.config.const):
                 for cfg in cfg_list:
                     if cfg.enabled:
                         zones.update(cfg.ipmi_zone)
@@ -458,7 +459,8 @@ class Service:
                                         f"{self.ipmi.get_fan_mode_name(self.last_fan_mode)} ({self.last_fan_mode})")
             configured_zones: Set[int] = set()
             for cfg_list in (self.config.cpu, self.config.hd, self.config.nvme,
-                             self.config.gpu, self.config.npu, self.config.pci, self.config.const):
+                             self.config.gpu, self.config.npu, self.config.pci, self.config.promql,
+                             self.config.const):
                 for cfg in cfg_list:
                     if cfg.enabled:
                         configured_zones.update(cfg.ipmi_zone)
@@ -521,6 +523,10 @@ class Service:
             if cfg.enabled:
                 self.log.msg(Log.LOG_DEBUG, f"PCI fan controller [{cfg.section}] enabled")
                 self.controllers.append(PciFc(self.log, self.udevc, self.ipmi, cfg))
+        for cfg in self.config.promql:
+            if cfg.enabled:
+                self.log.msg(Log.LOG_DEBUG, f"PromQL fan controller [{cfg.section}] enabled")
+                self.controllers.append(PromqlFc(self.log, self.ipmi, cfg))
         for cfg in self.config.const:
             if cfg.enabled:
                 self.log.msg(Log.LOG_DEBUG, f"CONST fan controller [{cfg.section}] enabled")
